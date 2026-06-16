@@ -5,6 +5,8 @@ into precise, context-aware implementation prompts for the code generation agent
 
 import logging
 
+from agent.skills.manager import get_skills_manager
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,8 +50,13 @@ class PromptBuilderAgent:
             else "- None detected"
         )
 
-        return f"""You are a senior software architect. Produce a concise implementation plan.
+        # Inject relevant domain skills into the design prompt
+        skills_mgr = get_skills_manager()
+        skill_context = f"{title} {req_text}"
+        skills_block = skills_mgr.inject(skill_context)
 
+        return f"""You are a senior software architect. Produce a concise implementation plan.
+{skills_block}
 ## Story
 ID: {story_id}
 Title: {title}

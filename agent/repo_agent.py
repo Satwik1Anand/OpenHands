@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -63,7 +64,9 @@ class RepositoryAgent:
         )
         os.makedirs(self.workspace_base, exist_ok=True)
 
-    async def clone_and_branch(self, repo_url: str, branch_name: str) -> str:
+    async def clone_and_branch(
+        self, repo_url: str, branch_name: str, reuse_workspace: bool = False
+    ) -> str:
         """Clone the repository and create a feature branch."""
         # Inject GitHub token into URL
         token = self.github_config.get("token", "")
@@ -73,29 +76,40 @@ class RepositoryAgent:
             )
 
         repo_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
+
+        # When not reusing, always create a fresh timestamped workspace so every
+        # run produces its own directory and nothing is silently overwritten.
+        if reuse_workspace:
+            workspace = Path(self.workspace_base) / repo_name
+        else:
+            ts = datetime.now().strftime("%Y%m%d%H%M%S")
+            workspace = Path(self.workspace_base) / f"{repo_name}_{ts}"
+
         # Use forward slashes — git clone requires POSIX-style paths on Windows too
-        workspace = Path(self.workspace_base) / repo_name
         workspace_str = workspace.as_posix()
 
         # Remove existing workspace (cross-platform, handles read-only .git files)
-        if workspace.exists():
-            import shutil
-            import stat
-
-            def _force_remove(func, path, _):
-                """Error handler that clears read-only flag, then retries."""
-                os.chmod(path, stat.S_IWRITE)
-                func(path)
-
-            shutil.rmtree(workspace, onerror=_force_remove)
+        # if workspace.exists():
+        #     import shutil
+        #     import stat
 
         Path(self.workspace_base).mkdir(parents=True, exist_ok=True)
 
-        logger.info("Cloning repository...")
-        self._run(["git", "clone", repo_url, workspace_str])
+        if workspace.exists() and reuse_workspace:
+            logger.info(f"Reusing existing workspace: {workspace}")
+            try:
+                self._run(["git", "fetch", "origin"], cwd=workspace_str)
+            except Exception as e:
+                logger.warning(f"Could not fetch: {e}")
+        else:
+            logger.info(f"Cloning repository into: {workspace}")
+            self._run(["git", "clone", repo_url, workspace_str])
 
-        logger.info(f"Creating branch: {branch_name}")
-        self._run(["git", "checkout", "-b", branch_name], cwd=workspace_str)
+        logger.info(f"Switching to branch: {branch_name}")
+        try:
+            self._run(["git", "checkout", branch_name], cwd=workspace_str)
+        except Exception:
+            self._run(["git", "checkout", "-b", branch_name], cwd=workspace_str)
 
         # Configure git identity for commits
         self._run(

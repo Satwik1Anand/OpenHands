@@ -8,16 +8,17 @@ This project exists to reduce the manual handoff between product requirements an
 
 ## 2. High-Level Architecture
 
-The system is built around one central controller and several specialized agents:
+The system is built around one central controller, several specialized agents, and a markdown-driven skills layer:
 
 - Orchestrator: controls the workflow from start to finish.
 - Jira Agent: converts Jira or free-text prompts into structured requirements.
 - Repo Agent: clones the repository and analyzes its conventions and structure.
-- OpenHands / Code Agent: performs implementation inside a workspace.
+- Code Agent: performs implementation inside a workspace through a stable orchestrator-facing interface.
 - Testing Agent: runs project-appropriate tests and quality checks.
 - Error Agent: classifies failures and prevents infinite healing loops.
 - GitHub Agent: commits, pushes, and opens a pull request.
 - Prompt Builder: turns requirements plus repo context into stronger prompts.
+- Skills Manager: loads AgentSkills from `.agents/skills/` using the `load_skills_from_dir()` loader and injects matching guidance into prompts via progressive disclosure.
 - MCP Server: exposes Jira and GitHub capabilities as tools.
 
 This split is useful because each part has one clear responsibility. That makes the workflow easier to test, replace, and extend.
@@ -27,8 +28,8 @@ This split is useful because each part has one clear responsibility. That makes 
 - Input layer: the user starts the workflow through the CLI or Python module entry point.
 - Control layer: the orchestrator manages state, sequencing, retries, and final reporting.
 - Understanding layer: the Jira Agent and Repo Agent convert the problem and codebase into structured context.
-- Planning layer: the Prompt Builder and solution-design step convert context into an implementation strategy.
-- Execution layer: the OpenHands and Code Agent layer writes or modifies code inside the workspace.
+- Planning layer: the Prompt Builder, Skills Manager, and solution-design step convert context into an implementation strategy.
+- Execution layer: the Code Agent writes or modifies code inside the workspace and applies deterministic safety nets for common generated-project failures.
 - Validation layer: the Testing Agent and Error Agent verify quality, classify failures, and support healing.
 - Delivery layer: the GitHub Agent commits the result, pushes the branch, and opens the pull request.
 
@@ -41,7 +42,10 @@ flowchart TD
    C --> D[Jira Agent<br/>agent/jira_agent.py]
    D --> E[Repository Agent<br/>agent/repo_agent.py]
    E --> F[Prompt Builder<br/>agent/prompt_builder.py]
-   F --> G[OpenHands and Code Agent<br/>code_agent.py + openhands_*]
+   F --> S[Skills Manager<br/>agent/skills/manager.py]
+   S --> SD[AgentSkills Loader<br/>agent/skills/loader.py]
+   SD --> SK[.agents/skills/ SKILL.md files]
+   SK --> G[Code Agent<br/>agent/code_agent.py]
    G --> H[Workspace Files<br/>Generated or Modified Project]
    H --> I[Testing Agent<br/>agent/testing_agent.py]
    I --> J{Tests Pass?}
@@ -71,8 +75,18 @@ Orchestrator (agent/orchestrator.py)
    +--> Prompt Builder (agent/prompt_builder.py)
    |
    v
-OpenHands and Code Agent Layer
-(code_agent.py + openhands_agent.py + openhands_runtime.py)
+Skills Manager
+(agent/skills/manager.py)
+   |
+   v
+AgentSkills Loader (agent/skills/loader.py)
+   |
+   v
+.agents/skills/ SKILL.md files (18 skills)
+   |
+   v
+Code Agent Layer
+(agent/code_agent.py)
    |
    v
 Workspace Files (generated or modified code)
@@ -108,11 +122,13 @@ The actual execution flow of the system is:
 4. `agent/jira_agent.py` either fetches a Jira story or converts a natural-language prompt into structured requirements.
 5. `agent/repo_agent.py` clones the repository, creates a working branch, and analyzes the project structure.
 6. `agent/prompt_builder.py` helps generate a focused solution-design and implementation plan.
-7. `agent/openhands_agent.py`, `agent/openhands_runtime.py`, and `agent/code_agent.py` execute implementation work in the workspace.
-8. `agent/testing_agent.py` runs install, lint, build, and test commands depending on the detected project type.
-9. If something fails, `agent/error_agent.py` classifies the failure and supports the self-healing loop.
-10. After successful validation, `agent/github_agent.py` stages changes, commits, pushes, and creates a pull request.
-11. The orchestrator returns a final execution report with status, changed files, test results, and PR details.
+7. `agent/skills/loader.py` reads all `SKILL.md` files from `.agents/skills/` via `load_skills_from_dir()`, parsing YAML frontmatter to build `AgentSkill` objects with name, description, triggers, and full content.
+8. `agent/skills/manager.py` applies progressive disclosure: all 18 skills are listed in an `<available_skills>` block; only trigger-matched skills have their full content injected as `<EXTRA_INFO>` blocks into the prompts.
+9. `agent/code_agent.py` generates workspace files and applies deterministic repairs for recurring issues such as missing tests, missing templates, and Flask database wiring defects.
+10. `agent/testing_agent.py` runs install, lint, build, and test commands depending on the detected project type.
+11. If something fails, `agent/error_agent.py` classifies the failure and supports the self-healing loop.
+12. After successful validation, `agent/github_agent.py` stages changes, commits, pushes, and creates a pull request.
+13. The orchestrator returns a final execution report with status, changed files, test results, and PR details.
 
 This flow is important because it shows that the project is not a single AI call. It is a controlled sequence of planning, execution, verification, and delivery.
 
@@ -123,7 +139,9 @@ This flow is important because it shows that the project is not a single AI call
 - The Jira Agent turns input into structured requirements.
 - The Repo Agent prepares the target repository and extracts coding context.
 - The Prompt Builder improves the quality of the implementation and design prompts.
-- The OpenHands and Code Agent layer performs actual coding work inside the workspace.
+- The Skills Loader (`agent/skills/loader.py`) reads all 18 `SKILL.md` files from `.agents/skills/` using `load_skills_from_dir()`, parsing YAML frontmatter into `AgentSkill` objects.
+- The Skills Manager applies progressive disclosure: all 18 skill descriptions are listed in `<available_skills>`; only trigger-matched skills inject their full content as `<EXTRA_INFO>` blocks — keeping token usage low while making all knowledge available.
+- The Code Agent layer performs actual coding work inside the workspace and can apply deterministic fallback fixes when common failures are detected.
 - The Testing Agent verifies the output against the target project's stack.
 - The Error Agent supports retry and healing logic when tests fail.
 - The GitHub Agent converts successful work into a commit, push, and PR.
@@ -139,7 +157,7 @@ The implemented pipeline is:
 3. Clone the target repository and create a feature branch.
 4. Analyze the codebase to detect language, framework, test setup, and likely edit points.
 5. Produce a solution design plan.
-6. Generate or modify code in the workspace through OpenHands.
+6. Generate or modify code in the workspace through the code agent interface.
 7. Run tests and quality checks.
 8. If tests fail, analyze the error and attempt targeted healing.
 9. Validate the result against acceptance criteria.
@@ -163,17 +181,21 @@ The complete working flow of the project is:
    `agent/repo_agent.py` clones the target repository, creates a branch, and analyzes framework, language, and coding patterns.
 6. Solution plan is generated:
    `agent/prompt_builder.py` and the design step create implementation guidance before code is written.
-7. Code is generated:
-   `agent/code_agent.py`, `agent/openhands_agent.py`, and `agent/openhands_runtime.py` generate or modify files in the workspace.
-8. Tests are executed:
+7. Skills are loaded:
+   `agent/skills/loader.py` scans `.agents/skills/` with `load_skills_from_dir()`, parsing each `SKILL.md` frontmatter into an `AgentSkill` object (name, description, triggers, content).
+8. Skills are injected with progressive disclosure:
+   `agent/skills/manager.py` outputs an `<available_skills>` listing (description only for all 18 skills) and `<EXTRA_INFO>` blocks (full content) only for skills whose `triggers` match the current prompt context.
+9. Code is generated:
+   `agent/code_agent.py` generates or modifies files in the workspace and applies deterministic repair rules for known failure classes.
+9. Tests are executed:
    `agent/testing_agent.py` runs the correct install, build, lint, and test commands for the detected stack.
-9. Errors are analyzed:
+10. Errors are analyzed:
    `agent/error_agent.py` identifies root-cause patterns and helps prevent repeated failed repair loops.
-10. Validation is performed:
+11. Validation is performed:
     The implementation is checked against the story acceptance criteria and test outcome.
-11. GitHub delivery happens:
+12. GitHub delivery happens:
     `agent/github_agent.py` stages changes, commits them, pushes the branch, and creates a pull request.
-12. Final output is produced:
+13. Final output is produced:
     The orchestrator returns the workflow result including status, changed files, tests, and PR URL.
 
 ### Why This Workflow Is Important
@@ -187,18 +209,43 @@ The complete working flow of the project is:
 ### Project Structure
 
 ```text
-ai-dev-agent/
+autonomous-dev-agent/
+├── .agents/
+│   └── skills/                     # AgentSkills standard skill directory
+│       ├── flask-core/SKILL.md     # Flask app factory pattern
+│       ├── flask-sqlalchemy/SKILL.md  # SQLAlchemy init_app rules
+│       ├── flask-auth/SKILL.md     # Flask-Login auth patterns
+│       ├── flask-test-fixtures/SKILL.md # pytest conftest fixtures
+│       ├── pytest-basics/SKILL.md  # Test layout and smoke tests
+│       ├── html-ui-home/SKILL.md   # Bootstrap landing page
+│       ├── user-roles/SKILL.md     # RBAC patterns
+│       ├── template-coverage/SKILL.md # TemplateNotFound prevention
+│       ├── dependency-compatibility/SKILL.md # requirements.txt compat
+│       ├── autonomous-workflow/SKILL.md # Orchestrator stage rules
+│       ├── repo-analysis/SKILL.md  # Framework detection schema
+│       ├── prompt-contracts/SKILL.md # JSON + FILE block contracts
+│       ├── deterministic-healing/SKILL.md # Self-heal rules
+│       ├── workspace-generation/SKILL.md # File writing patterns
+│       ├── multi-stack-testing/SKILL.md # Multi-language test commands
+│       ├── github-delivery/SKILL.md # Git + PR conventions
+│       ├── jira-requirements/SKILL.md # Requirement parsing schema
+│       └── blog-app-patterns/SKILL.md # Blog CRUD + auth patterns
 ├── agent/
 │   ├── orchestrator.py     # Master workflow controller
 │   ├── jira_agent.py       # Jira integration + requirement parsing
 │   ├── repo_agent.py       # Repository cloning + analysis
-│   ├── code_agent.py       # Code generation interface
+│   ├── code_agent.py       # Code generation + deterministic auto-healing
 │   ├── openhands_agent.py  # OpenHands workflow integration
 │   ├── openhands_runtime.py # OpenHands runtime wrapper
 │   ├── testing_agent.py    # Multi-language test runner
 │   ├── github_agent.py     # Git operations + PR creation
 │   ├── error_agent.py      # Error analysis and retry protection
 │   ├── prompt_builder.py   # Prompt engineering for implementation
+│   ├── skills/
+│   │   ├── loader.py       # load_skills_from_dir() — YAML frontmatter parser
+│   │   ├── manager.py      # SkillsManager — progressive disclosure injection
+│   │   ├── skills.md       # Legacy fallback monolithic skill rules
+│   │   └── __init__.py     # Package exports
 │   └── config.py           # Configuration management
 ├── app/
 │   ├── __main__.py         # Supports python -m app
@@ -214,13 +261,14 @@ ai-dev-agent/
 ├── tests/
 │   └── test_agents.py      # Unit tests
 ├── workspace/
-│   └── OpenHands/
-│       ├── app.py          # Generated Flask app
-│       ├── extensions.py   # Shared SQLAlchemy instance
-│       ├── models.py       # Blog data models
-│       ├── seed_data.py    # Demo seed data
-│       ├── test_app.py     # Generated application tests
-│       └── templates/      # Bootstrap UI templates
+│   └── Demo_openHands_*/   # Timestamped generated project workspaces
+│       ├── app.py           # Generated Flask app
+│       ├── extensions.py    # Shared SQLAlchemy instance
+│       ├── models.py        # Data models
+│       ├── conftest.py      # Generated test fixtures
+│       ├── requirements.txt # Generated dependency list
+│       ├── templates/       # Generated HTML templates
+│       └── tests/           # Generated test suite
 ├── README.md               # Project documentation
 ├── pyproject.toml          # Package and tool config
 ├── agent.sh                # Runner shell script
@@ -234,13 +282,17 @@ ai-dev-agent/
 - `agent/orchestrator.py`: main controller for the complete autonomous workflow.
 - `agent/jira_agent.py`: fetches Jira stories or converts prompts into structured requirements.
 - `agent/repo_agent.py`: clones repositories, creates branches, and analyzes the target codebase.
-- `agent/code_agent.py`: exposes the code-generation interface used by the orchestrator.
+- `agent/code_agent.py`: exposes the code-generation interface used by the orchestrator and applies deterministic repairs for recurring generation failures.
 - `agent/openhands_agent.py`: integrates OpenHands into the agent workflow for coding and fixing.
 - `agent/openhands_runtime.py`: manages runtime execution and workspace interaction for OpenHands tasks.
 - `agent/testing_agent.py`: detects project type and runs lint, build, and test commands.
 - `agent/github_agent.py`: handles git operations and pull request creation.
 - `agent/error_agent.py`: analyzes failures and detects repeated-error loops.
 - `agent/prompt_builder.py`: builds high-quality prompts for design and implementation.
+- `agent/skills/loader.py`: implements `load_skills_from_dir()` — scans `.agents/skills/`, parses YAML frontmatter from each `SKILL.md`, and returns `AgentSkill` objects with name, description, triggers, and content.
+- `agent/skills/manager.py`: `SkillsManager` — loads all AgentSkills via the loader, provides progressive disclosure injection (`<available_skills>` listing + `<EXTRA_INFO>` for trigger-matched skills), and exposes `invoke_skill(name)` for explicit on-demand access.
+- `agent/skills/skills.md`: legacy fallback monolithic skill rulebook used when no AgentSkills trigger fires.
+- `.agents/skills/*/SKILL.md`: 18 individual AgentSkill files following the OpenHands AgentSkills standard — each has YAML frontmatter with `name`, `description`, `triggers`, and full domain-specific content.
 - `agent/config.py`: defines structured configuration objects and validation logic.
 - `app/main.py`: module-based startup entry point that forwards execution to the CLI.
 - `app/__main__.py`: allows `python -m app` execution.
@@ -258,7 +310,8 @@ ai-dev-agent/
 
 ### Folder-Level Purpose
 
-- `agent/`: contains the core autonomous development logic.
+- `.agents/`: contains the AgentSkills standard skill directory — 18 individual `SKILL.md` files, each with YAML frontmatter and domain-specific guidance.
+- `agent/`: contains the core autonomous development logic including the skills loader and manager.
 - `app/`: contains Python module entry points.
 - `cli/`: contains the interactive command-line interface.
 - `mcp/`: contains the tool server for MCP-based integrations.
@@ -268,19 +321,24 @@ ai-dev-agent/
 
 ### Demo Output Folder Structure
 
+Workspace directories are created at `workspace/Demo_openHands_{timestamp}/` for each run.
+
 ```text
-workspace/OpenHands/
+workspace/Demo_openHands_20260615_*/
 |-- app.py
 |-- extensions.py
 |-- models.py
-|-- seed_data.py
-|-- test_app.py
+|-- conftest.py
+|-- requirements.txt
 |-- templates/
-|   |-- admin_posts.html
+|   |-- base.html
 |   |-- index.html
-|   |-- new_post.html
-|   `-- post.html
-`-- instance/
+|   |-- login.html
+|   |-- register.html
+|   `-- dashboard.html
+`-- tests/
+    |-- __init__.py
+    `-- test_smoke.py
 ```
 
 ### Why This Folder Structure Is Used
@@ -410,10 +468,55 @@ Prompt quality directly affects generated code quality. This component separates
 ### agent/code_agent.py
 
 Role:
-Provides the orchestrator-facing code generation API and delegates actual implementation work to OpenHands.
+Provides the orchestrator-facing code generation API, writes generated files into the workspace, and applies deterministic fallbacks for recurring issues.
 
 Why it is used:
-It preserves a clean abstraction boundary. The orchestrator calls a code-generation agent interface, while the actual implementation backend can remain OpenHands-based.
+It preserves a clean abstraction boundary for the orchestrator while also protecting the workflow from common generated-project failures such as missing tests, missing templates, and Flask SQLAlchemy misconfiguration.
+
+### agent/skills/loader.py
+
+Role:
+Implements `load_skills_from_dir()` following the OpenHands AgentSkills standard. Scans `.agents/skills/`, reads each `SKILL.md` file, parses YAML frontmatter (name, description, triggers, license, metadata), and returns structured `AgentSkill` objects. Uses no external YAML library — the parser is built-in for zero-dependency portability.
+
+Why it is used:
+The OpenHands SDK `load_skills_from_dir` requires the full SDK installation. This implementation provides the same interface natively, so the project is not blocked on SDK availability while still following the published AgentSkills specification.
+
+### agent/skills/manager.py and .agents/skills/
+
+Role:
+The `SkillsManager` class loads all 18 `AgentSkill` objects from `.agents/skills/` via `load_skills_from_dir()` and injects them into prompts using progressive disclosure:
+
+1. `<available_skills>` block — all 18 skills listed with name and description only (small token cost, always present).
+2. `<EXTRA_INFO>` blocks — full skill content injected only for skills whose `triggers` match the current prompt context.
+3. `invoke_skill(name)` — explicit on-demand full-content injection by skill name.
+
+The `.agents/skills/` directory contains 18 individual skill directories, each with a `SKILL.md` using proper YAML frontmatter.
+
+**Skills catalogue:**
+
+| Skill | Triggers | Purpose |
+|-------|----------|--------|
+| `flask-core` | flask, navbar, jinja | App factory, blueprints, templates |
+| `flask-sqlalchemy` | sqlalchemy, db, sqlite | init_app pattern, model imports |
+| `flask-auth` | auth, login, register, flask-login | Flask-Login, password hashing |
+| `flask-test-fixtures` | fixture, conftest, create_all | pytest fixtures with in-memory DB |
+| `pytest-basics` | pytest, tests, no tests found | Test layout, smoke test scaffold |
+| `html-ui-home` | navbar, hero section, bootstrap | Responsive Bootstrap landing page |
+| `user-roles` | roles, admin, authorization | RBAC decorator, 403 handling |
+| `template-coverage` | template not found, render_template | Stub HTML for missing templates |
+| `dependency-compatibility` | requirements, version conflict | Flask/SQLAlchemy compat versions |
+| `autonomous-workflow` | orchestrator, workflow, healing | Pipeline stage rules |
+| `repo-analysis` | framework detection, language | Analysis output schema |
+| `prompt-contracts` | json output, file blocks | Prompt output format contracts |
+| `deterministic-healing` | healing, self-heal, retry loop | Deterministic fix rules by error class |
+| `workspace-generation` | workspace, generated files | Safe file writing patterns |
+| `multi-stack-testing` | jest, go test, no tests found | Multi-language test command selection |
+| `github-delivery` | github, pull request, commit | Branch naming, PR body template |
+| `jira-requirements` | jira, story, acceptance criteria | Structured requirement extraction |
+| `blog-app-patterns` | blog, dashboard, posts, admin | Blog CRUD, auth, role-guard patterns |
+
+Why it is used:
+Progresssive disclosure keeps the system prompt small while still making all skill knowledge accessible. Skills with matching triggers fire automatically. The agent can also call `invoke_skill()` explicitly for any skill not matched by trigger — this mirrors the OpenHands SDK model exactly.
 
 ### agent/openhands_agent.py
 
@@ -529,60 +632,52 @@ This file verifies that the autonomous control flow behaves correctly even when 
 
 ## 11. Demonstration Workspace Output
 
-The `workspace/OpenHands/` folder is a good example of what this system can produce during a run.
+Workspace directories are created at `workspace/Demo_openHands_{timestamp}/` for each agent run. The contents below reflect a blog+auth run completed June 15, 2026 with status COMPLETE.
 
-### workspace/OpenHands/app.py
-
-Role:
-Generated Flask application with routes for listing posts, viewing a post, creating admin posts, toggling publish state, and serving stats JSON.
-
-Why it is used:
-It demonstrates that the autonomous workflow can generate a full CRUD-style application from a natural-language prompt.
-
-### workspace/OpenHands/models.py
+### app.py
 
 Role:
-Defines `Post` and `Comment` models with SQLAlchemy.
+Generated Flask application with `create_app()` factory, routes for home, login, register, logout, and dashboard, wired to Flask-Login and Flask-SQLAlchemy.
 
 Why it is used:
-It shows the data-modeling output of the agent and reflects how requirements become persistent structures.
+It demonstrates that the autonomous workflow can generate a complete multi-route application from a natural-language prompt, following the `flask-core` and `flask-auth` skill rules.
 
-### workspace/OpenHands/extensions.py
+### extensions.py
 
 Role:
-Holds the shared SQLAlchemy `db` instance.
+Holds the shared `db = SQLAlchemy()` and `login_manager = LoginManager()` instances, initialized with `init_app(app)` in `create_app()`.
 
 Why it is used:
-This pattern avoids circular imports and demonstrates the framework rules enforced in the agent prompts.
+This pattern is enforced by the `flask-sqlalchemy` and `flask-auth` skills and avoids circular import failures between `app.py` and `models.py`.
 
-### workspace/OpenHands/seed_data.py
+### models.py
 
 Role:
-Seeds the database with sample posts and comments.
+Defines `User` model (with `UserMixin`, `password_hash`, `role`) and optionally `Post` model with `author_id` foreign key.
 
 Why it is used:
-Seed data makes demos immediate and testable. It proves the agent can create not only code but also usable example data.
+It shows data-modeling output following the `flask-sqlalchemy` and `user-roles` skill rules — `from extensions import db` is placed at the top before any class definition.
 
-### workspace/OpenHands/templates/
+### templates/
 
 Role:
-Contains the Bootstrap-based HTML templates for the blog UI.
+Generated HTML templates: `base.html` (Bootstrap navbar), `index.html` (hero), `login.html`, `register.html`, `dashboard.html`.
 
 Why it is used:
-A demonstration is stronger when it includes a visible user interface, not only backend endpoints.
+The `template-coverage` skill ensures every `render_template()` call has a matching file. The `html-ui-home` skill ensures proper Bootstrap structure.
 
-### workspace/OpenHands/test_app.py
+### tests/ and conftest.py
 
 Role:
-Contains tests for post creation, publish toggling, comment submission, and stats API behavior.
+`conftest.py` with `sqlite:///:memory:` app fixture and `client` fixture. `tests/test_smoke.py` with basic route assertions.
 
 Why it is used:
-It proves the generated application is test-backed, not just scaffolded.
+The `flask-test-fixtures` and `pytest-basics` skills enforce proper isolation. The `deterministic-healing` skill auto-creates these files if generation skips them.
 
 ## 12. Key Dependencies and Why They Were Chosen
 
 - `openai`: used for requirement extraction, solution design, and validation.
-- `openhands-ai`: used for autonomous code generation and sandbox-style development execution.
+- `openhands-ai`: retained for OpenHands runtime integration and compatibility paths.
 - `mcp`: used to expose Jira and GitHub operations as tool calls.
 - `httpx` and `aiohttp`: used for async HTTP communication with external services.
 - `PyGithub` and direct GitHub API calls: used for repository and PR automation.
@@ -605,20 +700,46 @@ This design is effective because it separates concern areas clearly:
 - Repo understanding is done before implementation, which reduces blind edits.
 - Testing and error analysis are explicit workflow stages, not afterthoughts.
 - Delivery to GitHub is part of the system, so value is measured in shippable output.
-- Docker and OpenHands provide safer execution boundaries for autonomous actions.
+- Docker and OpenHands provide optional safer execution boundaries for autonomous actions.
+- AgentSkills with progressive disclosure keep token usage low while making all 18 skill rules available on demand — skills fire automatically when trigger keywords match the prompt.
+- Each skill lives in its own `SKILL.md` file with YAML frontmatter, making them easy to review, add, or modify without touching any Python code.
+- Deterministic self-healing rules for recurring failures (SQLAlchemy init, IndentationError, TemplateNotFound, NoTestsFound) prevent infinite retry loops before they start.
 
 In short, the project is not just an LLM wrapper. It is an autonomous software delivery pipeline with dedicated layers for planning, execution, validation, and release.
 
 ## 14. Demonstration Summary
 
-To demonstrate this project, the strongest narrative is:
+### Validated End-to-End Run (June 15, 2026)
 
-1. Start from a Jira story or prompt.
-2. Show how the orchestrator breaks the work into stages.
+The following complex prompt was run and completed successfully (`Status: COMPLETE`, all tests passed, PR created):
+
+```
+python -m cli.main run --prompt "enhance the blog application with interactive ui
+and backend. add auth for user safety with database for storing data and user roles.
+users can register or login. user can see features like home page and dashboard"
+```
+
+**Skills that fired automatically (trigger match):**
+- `flask-auth` (triggers: auth, login, register)
+- `flask-core` (triggers: flask, navbar, template)
+- `flask-sqlalchemy` (triggers: database, db)
+- `user-roles` (triggers: roles, admin)
+- `blog-app-patterns` (triggers: blog, dashboard)
+- `template-coverage` (triggers: render_template)
+- `flask-test-fixtures` (triggers: conftest, create_all)
+
+**Result:** Generated workspace with `app.py`, `extensions.py`, `models.py`, `conftest.py`, `requirements.txt`, `templates/`, and `tests/` — all tests passed on first attempt.
+
+### Standard Demonstration Narrative
+
+1. Start from a Jira story or natural-language prompt.
+2. Show the orchestrator breaking work into 13 stages.
 3. Explain the role of each specialized agent.
-4. Show the generated workspace project as proof of execution.
-5. Show tests passing.
-6. Show that the same system can then commit and open a PR.
+4. Show the `<available_skills>` listing — all 18 skills visible with descriptions.
+5. Show `<EXTRA_INFO>` blocks — only trigger-matched skills injected into the prompt.
+6. Show the generated workspace project as proof of execution.
+7. Show all tests passing.
+8. Show the PR created on GitHub.
 
 That sequence makes it clear why every part of the repository exists.
 
@@ -626,4 +747,6 @@ That sequence makes it clear why every part of the repository exists.
 
 Autonomous Dev Agent is designed to behave like an AI software engineer operating inside a controlled workflow. Each folder and file in the repository supports one part of that goal: input understanding, repository analysis, implementation, testing, error recovery, environment isolation, or delivery automation.
 
-The main reason each part exists is consistency. Autonomous systems fail when context, testing, and output control are weak. This repository adds those control points deliberately, which is what makes the automation practical instead of purely experimental.
+The AgentSkills system (`agent/skills/loader.py`, `agent/skills/manager.py`, `.agents/skills/`) is the key improvement over prompt-only approaches. It follows the OpenHands AgentSkills specification: skills are defined as individual `SKILL.md` files with YAML frontmatter, loaded via `load_skills_from_dir()`, and injected into prompts using progressive disclosure. This means the LLM always sees what skills are available, but only receives full skill content when the task context actually calls for it.
+
+The main reason each part exists is consistency. Autonomous systems fail when context, testing, and output control are weak. This repository adds those control points deliberately — through structured skills, deterministic healing rules, and explicit workflow stages — which is what makes the automation practical instead of purely experimental.

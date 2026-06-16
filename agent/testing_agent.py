@@ -239,8 +239,12 @@ class TestingAgent:
 
         # Run tests
         logger.info("Running pytest...")
+        # Ensure imports resolve against the generated project, not the host agent repo.
+        test_env = {**os.environ, "PYTHONPATH": workspace}
         result = self._run_command(
-            ["python", "-m", "pytest", "-v", "--tb=short", "--no-header"], workspace
+            ["python", "-m", "pytest", "-v", "--tb=short", "--no-header"],
+            workspace,
+            env=test_env,
         )
         output_parts.append("=== pytest ===\n" + result.stdout + result.stderr)
 

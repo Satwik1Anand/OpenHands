@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Maps error patterns → error category
 ERROR_PATTERNS = [
+    (r"ResolutionImpossible|conflicting dependencies|Cannot install -r requirements", "DependencyConflict"),
     (r"SyntaxError", "SyntaxError"),
     (r"IndentationError", "IndentationError"),
     (r"TabError", "IndentationError"),
@@ -27,11 +28,12 @@ ERROR_PATTERNS = [
     (r"PermissionError", "PermissionError"),
     (r"ConnectionError|ConnectionRefusedError|TimeoutError", "NetworkError"),
     (r"subprocess\.CalledProcessError|exit code [1-9]", "ExecutionError"),
+    (r"ERROR collecting|ImportError while importing test module|ModuleNotFoundError", "CollectionError"),
     (r"collected 0 items", "NoTestsFound"),
-    (r"ERROR collecting", "CollectionError"),
 ]
 
 FIX_STRATEGIES = {
+    "DependencyConflict": "Relax or reconcile pinned versions in requirements.txt (especially Flask/Werkzeug). Reinstall dependencies.",
     "SyntaxError": "Rewrite the entire file from scratch with correct syntax. Never patch syntax errors line-by-line.",
     "IndentationError": "Rewrite the entire file using exactly 4 spaces per indent level. No tabs.",
     "ModuleNotFoundError": "Install the missing package with: pip install -q <package>. Check if it's a local module path issue.",
